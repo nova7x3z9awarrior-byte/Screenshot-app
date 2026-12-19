@@ -1,0 +1,82 @@
+name: Android APK Build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Screenshot APK
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 37
+        run: sdkmanager "platforms;android-37"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Validate Gradle wrapper
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --version
+
+      - name: Build debug APK
+        run: ./gradlew --no-daemon --stacktrace clean assembleDebug
+
+      - name: Prepare release signing key
+        if: env.RELEASE_KEYSTORE_BASE64 != ''
+        run: |
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-upload.jks"
+          test -s "$RUNNER_TEMP/release-upload.jks"
+
+      - name: Build signed release APK
+        if: env.RELEASE_KEYSTORE_BASE64 != ''
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release-upload.jks
+        run: |
+          test -n "$STORE_PASSWORD"
+          test -n "$KEY_PASSWORD"
+          ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: Screenshot-app-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload signed release APK
+        if: env.RELEASE_KEYSTORE_BASE64 != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: Screenshot-app-release
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
