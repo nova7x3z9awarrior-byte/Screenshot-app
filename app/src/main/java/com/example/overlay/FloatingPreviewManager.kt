@@ -34,10 +34,12 @@ import com.example.capture.InAppPreviewData
 import com.example.capture.MediaStoreHelper
 import com.example.data.CapturedScreenshot
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 
 /**
@@ -60,8 +62,11 @@ class FloatingPreviewManager(
     private var previewParams: WindowManager.LayoutParams? = null
     private var deleteTargetView: LinearLayout? = null
     private var deleteTargetParams: WindowManager.LayoutParams? = null
+    private var flashView: View? = null
 
     private var currentScreenshot: CapturedScreenshot? = null
+    private var currentSaveJob: Deferred<CapturedScreenshot?>? = null
+    private var currentPreviewId: Long = 0L
     private var currentThumbnail: Bitmap? = null
     private var currentDurationMs: Long = 3500L
     private var hapticEnabled: Boolean = true
@@ -69,6 +74,8 @@ class FloatingPreviewManager(
     private var isDragging: Boolean = false
     private var isDismissing: Boolean = false
     private var snapAnimator: ValueAnimator? = null
+
+    private val idCounter = AtomicLong(1L)
 
     private fun baseMarginStartPx(): Int = dp(14)
     private fun baseOffsetYPx(): Int = dp(96)
@@ -79,27 +86,143 @@ class FloatingPreviewManager(
         }
     }
 
+    /**
+     * Dismisses any visible floating preview immediately so it never appears inside a new screenshot.
+     */
+    fun hideForCapture() {
+        mainHandler.post {
+            CaptureStore.clearInAppPreview()
+            dismissImmediate()
+        }
+    }
+
+    /**
+     * Shows a crisp, brief white screen flash to give immediate native shutter feedback.
+     */
+    fun showCaptureFlash() {
+        if (!canDrawOverlays()) return
+        mainHandler.post {
+            flashView?.let {
+                it.animate().cancel()
+                safeRemoveView(it)
+                flashView = null
+            }
+            val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+            val view = View(context).apply {
+                setBackgroundColor(Color.WHITE)
+                alpha = 0.52f
+            }
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT,
+            )
+            try {
+                windowManager.addView(view, params)
+                flashView = view
+                view.animate()
+                    .alpha(0f)
+                    .setDuration(150L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .setListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            safeRemoveView(view)
+                            if (flashView === view) flashView = null
+                        }
+                    })
+                    .start()
+            } catch (_: Exception) {
+                flashView = null
+            }
+        }
+    }
+
     fun show(
         screenshot: CapturedScreenshot,
         fullBitmap: Bitmap,
         durationMs: Long,
         hapticEnabled: Boolean,
     ) {
+        val id = idCounter.incrementAndGet()
         val thumbnail = MediaStoreHelper.createPreviewThumbnail(fullBitmap)
         mainHandler.post {
-            if (canDrawOverlays()) {
-                CaptureStore.clearInAppPreview()
-                showOverlayPreview(screenshot, thumbnail, durationMs, hapticEnabled)
-            } else {
-                CaptureStore.postInAppPreview(
-                    InAppPreviewData(
-                        screenshot = screenshot,
-                        thumbnail = thumbnail,
-                        durationMs = durationMs,
-                        hapticEnabled = hapticEnabled,
-                    )
-                )
+            showThumbnailInternal(
+                id = id,
+                screenshot = screenshot,
+                saveJob = null,
+                thumbnail = thumbnail,
+                durationMs = durationMs,
+                hapticEnabled = hapticEnabled,
+            )
+        }
+    }
+
+    /**
+     * Immediately displays the left-side preview thumbnail while lossless PNG saving continues
+     * in the background. Tapping or deleting awaits completion transparently if still saving.
+     */
+    fun showWithBackgroundSave(
+        thumbnail: Bitmap,
+        saveJob: Deferred<CapturedScreenshot?>,
+        durationMs: Long,
+        hapticEnabled: Boolean,
+    ) {
+        val id = idCounter.incrementAndGet()
+        mainHandler.post {
+            showThumbnailInternal(
+                id = id,
+                screenshot = null,
+                saveJob = saveJob,
+                thumbnail = thumbnail,
+                durationMs = durationMs,
+                hapticEnabled = hapticEnabled,
+            )
+        }
+        scope.launch {
+            val saved = saveJob.await()
+            if (saved == null) {
+                Toast.makeText(context, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
+                if (currentPreviewId == id) {
+                    dismissImmediate()
+                }
+            } else if (currentSaveJob === saveJob) {
+                currentScreenshot = saved
             }
+        }
+    }
+
+    private fun showThumbnailInternal(
+        id: Long,
+        screenshot: CapturedScreenshot?,
+        saveJob: Deferred<CapturedScreenshot?>?,
+        thumbnail: Bitmap,
+        durationMs: Long,
+        hapticEnabled: Boolean,
+    ) {
+        if (canDrawOverlays()) {
+            CaptureStore.clearInAppPreview()
+            showOverlayPreview(id, screenshot, saveJob, thumbnail, durationMs, hapticEnabled)
+        } else {
+            CaptureStore.postInAppPreview(
+                InAppPreviewData(
+                    id = id,
+                    screenshot = screenshot,
+                    saveDeferred = saveJob,
+                    thumbnail = thumbnail,
+                    durationMs = durationMs,
+                    hapticEnabled = hapticEnabled,
+                )
+            )
         }
     }
 
@@ -108,14 +231,18 @@ class FloatingPreviewManager(
 
     @SuppressLint("ClickableViewAccessibility", "RtlHardcoded")
     private fun showOverlayPreview(
-        screenshot: CapturedScreenshot,
+        id: Long,
+        screenshot: CapturedScreenshot?,
+        saveJob: Deferred<CapturedScreenshot?>?,
         thumbnail: Bitmap,
         durationMs: Long,
         hapticEnabled: Boolean,
     ) {
         dismissImmediate()
 
+        this.currentPreviewId = id
         this.currentScreenshot = screenshot
+        this.currentSaveJob = saveJob
         this.currentThumbnail = thumbnail
         this.currentDurationMs = durationMs
         this.hapticEnabled = hapticEnabled
@@ -208,7 +335,9 @@ class FloatingPreviewManager(
             cleanupPreviewViews()
             CaptureStore.postInAppPreview(
                 InAppPreviewData(
+                    id = id,
                     screenshot = screenshot,
+                    saveDeferred = saveJob,
                     thumbnail = thumbnail,
                     durationMs = durationMs,
                     hapticEnabled = hapticEnabled,
@@ -275,9 +404,19 @@ class FloatingPreviewManager(
                 MotionEvent.ACTION_UP -> {
                     if (!movedBeyondSlop) {
                         val shot = currentScreenshot
+                        val saveJob = currentSaveJob
                         dismissImmediate()
                         if (shot != null) {
                             MediaStoreHelper.openInDefaultGallery(context, shot)
+                        } else if (saveJob != null) {
+                            scope.launch {
+                                val resolved = saveJob.await()
+                                if (resolved != null) {
+                                    MediaStoreHelper.openInDefaultGallery(context, resolved)
+                                } else {
+                                    Toast.makeText(context, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         }
                     } else if (isOverDeleteTarget) {
                         performDeleteAndDismiss()
@@ -385,7 +524,18 @@ class FloatingPreviewManager(
         val nowInside = rawX >= left && rawX <= right && rawY >= top && rawY <= bottom
         if (nowInside != isOverDeleteTarget) {
             isOverDeleteTarget = nowInside
-            target.background = createDeleteTargetBackground(highlighted = nowInside)
+            val bg = target.background as? GradientDrawable
+            if (bg != null) {
+                if (nowInside) {
+                    bg.setColor(Color.parseColor("#E53935"))
+                    bg.setStroke(dp(1), Color.parseColor("#FF8A80"))
+                } else {
+                    bg.setColor(Color.parseColor("#202020"))
+                    bg.setStroke(dp(1), Color.parseColor("#444444"))
+                }
+            } else {
+                target.background = createDeleteTargetBackground(highlighted = nowInside)
+            }
             val targetScale = if (nowInside) 1.15f else 1f
             target.animate()
                 .scaleX(targetScale)
@@ -458,6 +608,7 @@ class FloatingPreviewManager(
     private fun performDeleteAndDismiss() {
         isDismissing = true
         val shot = currentScreenshot
+        val saveJob = currentSaveJob
         val view = previewContainer
         feedbackHelper.vibrateDelete(hapticEnabled)
 
@@ -478,9 +629,10 @@ class FloatingPreviewManager(
             dismissImmediate()
         }
 
-        if (shot != null) {
+        if (shot != null || saveJob != null) {
             scope.launch {
-                val ok = MediaStoreHelper.deleteScreenshot(context, shot)
+                val resolved = shot ?: saveJob?.await()
+                val ok = resolved != null && MediaStoreHelper.deleteScreenshot(context, resolved)
                 withContext(Dispatchers.Main) {
                     val res = if (ok) R.string.msg_deleted else R.string.msg_delete_failed
                     Toast.makeText(context, res, Toast.LENGTH_SHORT).show()
@@ -527,6 +679,7 @@ class FloatingPreviewManager(
         isOverDeleteTarget = false
         isDismissing = false
         currentScreenshot = null
+        currentSaveJob = null
         currentThumbnail?.let { if (!it.isRecycled) it.recycle() }
         currentThumbnail = null
     }

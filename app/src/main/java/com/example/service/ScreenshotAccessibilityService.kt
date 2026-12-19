@@ -24,6 +24,7 @@ import com.example.data.ScrollingStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +54,9 @@ class ScreenshotAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var isScrollingActive = false
+
+    @Volatile
+    private var isSingleCaptureActive = false
 
     @Volatile
     private var lastScreenshotAtMs = 0L
@@ -90,60 +94,84 @@ class ScreenshotAccessibilityService : AccessibilityService() {
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    fun captureSingleScreen(action: ScreenshotAction, delayMs: Long = 160L) {
+    fun captureSingleScreen(action: ScreenshotAction, delayMs: Long = 140L) {
+        if (isSingleCaptureActive || isScrollingActive) return
+        isSingleCaptureActive = true
+
+        val app = ScreenshotsApp.instance
+        // Ensure any previous floating preview disappears before taking the new frame
+        app.floatingPreviewManager.hideForCapture()
+
         serviceScope.launch {
-            if (delayMs > 0) delay(delayMs)
-            val app = ScreenshotsApp.instance
-            val settings = app.settingsRepository.getCurrentSettings()
-            val result = takeScreenBitmapWithRetry()
-            val bitmap = when (result) {
-                is TakeShotResult.Success -> result.bitmap
-                TakeShotResult.RateLimited -> {
-                    Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_rate_limited, Toast.LENGTH_SHORT).show()
+            try {
+                if (delayMs > 0) delay(delayMs)
+                val settings = app.settingsRepository.getCurrentSettings()
+                val result = takeScreenBitmapWithRetry()
+                val bitmap = when (result) {
+                    is TakeShotResult.Success -> result.bitmap
+                    TakeShotResult.RateLimited -> {
+                        Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_rate_limited, Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    TakeShotResult.SecureOrFailed -> {
+                        Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_secure_window, Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                }
+
+                if (action == ScreenshotAction.PARTIAL) {
+                    CaptureStore.setPendingPartialBitmap(bitmap)
+                    val intent = Intent(this@ScreenshotAccessibilityService, PartialCaptureActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    }
+                    startActivity(intent)
                     return@launch
                 }
-                TakeShotResult.SecureOrFailed -> {
-                    Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_secure_window, Toast.LENGTH_SHORT).show()
-                    return@launch
+
+                // Instant shutter flash + sound + haptic right when frame is captured
+                app.floatingPreviewManager.showCaptureFlash()
+                app.feedbackHelper.playShutterSound(settings.screenshotSoundEnabled)
+                app.feedbackHelper.vibrateCapture(settings.hapticFeedbackEnabled)
+
+                if (settings.floatingPreviewEnabled) {
+                    val thumbnail = withContext(Dispatchers.Default) {
+                        MediaStoreHelper.createPreviewThumbnail(bitmap)
+                    }
+                    val saveJob = app.applicationScope.async(Dispatchers.IO) {
+                        try {
+                            MediaStoreHelper.saveScreenshotPng(this@ScreenshotAccessibilityService, bitmap)
+                        } finally {
+                            if (!bitmap.isRecycled) bitmap.recycle()
+                        }
+                    }
+                    app.floatingPreviewManager.showWithBackgroundSave(
+                        thumbnail = thumbnail,
+                        saveJob = saveJob,
+                        durationMs = settings.previewDuration.millis,
+                        hapticEnabled = settings.hapticFeedbackEnabled,
+                    )
+                } else {
+                    app.applicationScope.launch(Dispatchers.IO) {
+                        val saved = try {
+                            MediaStoreHelper.saveScreenshotPng(this@ScreenshotAccessibilityService, bitmap)
+                        } finally {
+                            if (!bitmap.isRecycled) bitmap.recycle()
+                        }
+                        withContext(Dispatchers.Main) {
+                            val res = if (saved != null) R.string.msg_saved else R.string.msg_capture_failed
+                            Toast.makeText(this@ScreenshotAccessibilityService, res, Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
+            } finally {
+                isSingleCaptureActive = false
             }
-
-            if (action == ScreenshotAction.PARTIAL) {
-                CaptureStore.setPendingPartialBitmap(bitmap)
-                val intent = Intent(this@ScreenshotAccessibilityService, PartialCaptureActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                }
-                startActivity(intent)
-                return@launch
-            }
-
-            app.feedbackHelper.playShutterSound(settings.screenshotSoundEnabled)
-            app.feedbackHelper.vibrateCapture(settings.hapticFeedbackEnabled)
-
-            val saved = MediaStoreHelper.saveScreenshotPng(this@ScreenshotAccessibilityService, bitmap)
-            if (saved == null) {
-                bitmap.recycle()
-                Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-
-            if (settings.floatingPreviewEnabled) {
-                app.floatingPreviewManager.show(
-                    screenshot = saved,
-                    fullBitmap = bitmap,
-                    durationMs = settings.previewDuration.millis,
-                    hapticEnabled = settings.hapticFeedbackEnabled,
-                )
-            } else {
-                Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_saved, Toast.LENGTH_SHORT).show()
-            }
-            bitmap.recycle()
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    fun startScrollingCapture(initialDelayMs: Long = 350L) {
-        if (isScrollingActive) return
+    fun startScrollingCapture(initialDelayMs: Long = 280L) {
+        if (isScrollingActive || isSingleCaptureActive) return
         if (!CaptureDispatcher.hasOverlayPermission(this)) {
             Toast.makeText(this, R.string.scrolling_needs_overlay, Toast.LENGTH_LONG).show()
             return
@@ -153,6 +181,7 @@ class ScreenshotAccessibilityService : AccessibilityService() {
         CaptureStore.resetScrollingFlags()
 
         val app = ScreenshotsApp.instance
+        app.floatingPreviewManager.hideForCapture()
         val overlay = app.scrollingOverlayManager
 
         overlay.show(
@@ -221,8 +250,8 @@ class ScreenshotAccessibilityService : AccessibilityService() {
                         break
                     }
 
-                    // Settle scrolling physics before next frame
-                    delay(620L)
+                    // Settle scrolling physics before next frame (tightened for snappier capture)
+                    delay(460L)
                     if (CaptureStore.cancelScrollingRequested || CaptureStore.finishScrollingRequested) {
                         overlay.setTemporarilyVisible(true)
                         break
@@ -312,30 +341,45 @@ class ScreenshotAccessibilityService : AccessibilityService() {
                     finalBase
                 }
 
+                // Detach ownership when handing off to background save so finally never recycles early
+                val ownedFinalBitmap = finalBitmap
+                if (finalBitmap === stitchedBitmap) stitchedBitmap = null
+                if (finalBitmap === lastFrame) lastFrame = null
+
                 app.feedbackHelper.playShutterSound(settings.screenshotSoundEnabled)
                 app.feedbackHelper.vibrateCapture(settings.hapticFeedbackEnabled)
 
-                val saved = MediaStoreHelper.saveScreenshotPng(this@ScreenshotAccessibilityService, finalBitmap)
-                if (saved != null) {
-                    if (settings.floatingPreviewEnabled) {
-                        app.floatingPreviewManager.show(
-                            screenshot = saved,
-                            fullBitmap = finalBitmap,
-                            durationMs = settings.previewDuration.millis,
-                            hapticEnabled = settings.hapticFeedbackEnabled,
-                        )
-                    } else {
-                        Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_saved, Toast.LENGTH_SHORT).show()
+                if (settings.floatingPreviewEnabled) {
+                    val thumbnail = withContext(Dispatchers.Default) {
+                        MediaStoreHelper.createPreviewThumbnail(ownedFinalBitmap)
                     }
+                    val saveJob = app.applicationScope.async(Dispatchers.IO) {
+                        try {
+                            MediaStoreHelper.saveScreenshotPng(this@ScreenshotAccessibilityService, ownedFinalBitmap)
+                        } finally {
+                            if (!ownedFinalBitmap.isRecycled) ownedFinalBitmap.recycle()
+                        }
+                    }
+                    app.floatingPreviewManager.showWithBackgroundSave(
+                        thumbnail = thumbnail,
+                        saveJob = saveJob,
+                        durationMs = settings.previewDuration.millis,
+                        hapticEnabled = settings.hapticFeedbackEnabled,
+                    )
                     if (sections <= 1 && endedReasonToast != null) {
                         Toast.makeText(this@ScreenshotAccessibilityService, endedReasonToast, Toast.LENGTH_LONG).show()
                     }
                 } else {
-                    Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
-                }
-
-                if (finalBitmap !== finalBase && !finalBitmap.isRecycled) {
-                    finalBitmap.recycle()
+                    val saved = MediaStoreHelper.saveScreenshotPng(this@ScreenshotAccessibilityService, ownedFinalBitmap)
+                    if (!ownedFinalBitmap.isRecycled) ownedFinalBitmap.recycle()
+                    if (saved != null) {
+                        Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_saved, Toast.LENGTH_SHORT).show()
+                        if (sections <= 1 && endedReasonToast != null) {
+                            Toast.makeText(this@ScreenshotAccessibilityService, endedReasonToast, Toast.LENGTH_LONG).show()
+                        }
+                    } else {
+                        Toast.makeText(this@ScreenshotAccessibilityService, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
+                    }
                 }
             } finally {
                 val base = stitchedBitmap
@@ -376,21 +420,25 @@ class ScreenshotAccessibilityService : AccessibilityService() {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         val buffer = screenshot.hardwareBuffer
                         val colorSpace = screenshot.colorSpace
-                        val bitmap = try {
-                            val wrapped = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
-                            val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                            wrapped?.recycle()
-                            copy
-                        } catch (_: Exception) {
-                            null
-                        } finally {
-                            buffer.close()
-                        }
-                        if (cont.isActive) {
-                            cont.resume(
-                                if (bitmap != null) TakeShotResult.Success(bitmap)
-                                else TakeShotResult.SecureOrFailed
-                            )
+                        serviceScope.launch(Dispatchers.Default) {
+                            val bitmap = try {
+                                val wrapped = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                                val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                                wrapped?.recycle()
+                                copy
+                            } catch (_: Exception) {
+                                null
+                            } finally {
+                                buffer.close()
+                            }
+                            if (cont.isActive) {
+                                cont.resume(
+                                    if (bitmap != null) TakeShotResult.Success(bitmap)
+                                    else TakeShotResult.SecureOrFailed
+                                )
+                            } else if (bitmap != null && !bitmap.isRecycled) {
+                                bitmap.recycle()
+                            }
                         }
                     }
 

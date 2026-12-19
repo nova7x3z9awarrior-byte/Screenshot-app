@@ -16,6 +16,7 @@ import com.example.R
 import com.example.data.CapturedScreenshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -57,11 +58,14 @@ object MediaStoreHelper {
                 ?: return@withContext null
 
             return@withContext try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                    if (!ok) {
-                        resolver.delete(uri, null, null)
-                        return@withContext null
+                resolver.openOutputStream(uri)?.let { raw ->
+                    BufferedOutputStream(raw, 64 * 1024).use { out ->
+                        val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        if (!ok) {
+                            resolver.delete(uri, null, null)
+                            return@withContext null
+                        }
+                        out.flush()
                     }
                 } ?: run {
                     resolver.delete(uri, null, null)
@@ -91,11 +95,12 @@ object MediaStoreHelper {
             }
             val file = File(dir, fileName)
             return@withContext try {
-                FileOutputStream(file).use { out ->
+                BufferedOutputStream(FileOutputStream(file), 64 * 1024).use { out ->
                     if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                         file.delete()
                         return@withContext null
                     }
+                    out.flush()
                 }
                 MediaScannerConnection.scanFile(
                     context,

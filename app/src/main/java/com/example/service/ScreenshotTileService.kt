@@ -26,16 +26,34 @@ class ScreenshotTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        val repo = ScreenshotsApp.instance.settingsRepository
+        val cached = repo.getCachedSettingsOrNull()
+        if (cached != null) {
+            applyTileIfChanged(cached.defaultAction.shortLabelRes)
+            return
+        }
         scope.launch {
-            val action = ScreenshotsApp.instance.settingsRepository.getCurrentSettings().defaultAction
-            qsTile?.apply {
-                state = Tile.STATE_INACTIVE
-                label = getString(R.string.tile_label)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    subtitle = getString(action.shortLabelRes)
-                }
-                updateTile()
+            val action = repo.getCurrentSettings().defaultAction
+            applyTileIfChanged(action.shortLabelRes)
+        }
+    }
+
+    private fun applyTileIfChanged(shortLabelRes: Int) {
+        val tile = qsTile ?: return
+        val newLabel = getString(R.string.tile_label)
+        val newSubtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            getString(shortLabelRes)
+        } else {
+            null
+        }
+        val subtitleChanged = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && tile.subtitle != newSubtitle
+        if (tile.state != Tile.STATE_INACTIVE || tile.label != newLabel || subtitleChanged) {
+            tile.state = Tile.STATE_INACTIVE
+            tile.label = newLabel
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                tile.subtitle = newSubtitle
             }
+            runCatching { tile.updateTile() }
         }
     }
 

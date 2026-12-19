@@ -8,41 +8,57 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 
+/**
+ * Ultra-lightweight shutter sound & haptic helper:
+ * - Audio engine (MediaActionSound) is allocated lazily and released on background memory trim
+ *   so zero SoundPool threads sit idle when the phone is sleeping.
+ * - Vibrator & AudioManager services are cached once instead of looked up per gesture/tick.
+ */
 class FeedbackHelper(private val context: Context) {
 
+    @Volatile
     private var shutterSound: MediaActionSound? = null
 
-    @Volatile
-    private var shutterLoaded: Boolean = false
-
-    init {
-        preloadShutterSound()
+    private val audioManager: AudioManager? by lazy {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
 
-    private fun preloadShutterSound() {
-        if (shutterSound != null) return
-        runCatching {
-            val sound = MediaActionSound()
-            sound.load(MediaActionSound.SHUTTER_CLICK)
-            shutterSound = sound
-            shutterLoaded = true
+    private val vibrator: Vibrator? by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                ?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }?.takeIf { it.hasVibrator() }
+    }
+
+    /**
+     * Optional warm-up called when the user opens the app UI or partial capture screen.
+     */
+    fun preloadIfEnabled(enabled: Boolean) {
+        if (!enabled || shutterSound != null) return
+        ensureShutterLoaded()
+    }
+
+    private fun ensureShutterLoaded(): MediaActionSound? {
+        shutterSound?.let { return it }
+        return synchronized(this) {
+            shutterSound?.let { return@synchronized it }
+            runCatching {
+                MediaActionSound().also { sound ->
+                    sound.load(MediaActionSound.SHUTTER_CLICK)
+                    shutterSound = sound
+                }
+            }.getOrNull()
         }
     }
 
     fun playShutterSound(enabled: Boolean) {
         if (!enabled) return
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audioManager?.ringerMode == AudioManager.RINGER_MODE_SILENT) return
         runCatching {
-            val sound = shutterSound ?: run {
-                preloadShutterSound()
-                shutterSound
-            } ?: return@runCatching
-            if (!shutterLoaded) {
-                sound.load(MediaActionSound.SHUTTER_CLICK)
-                shutterLoaded = true
-            }
-            sound.play(MediaActionSound.SHUTTER_CLICK)
+            ensureShutterLoaded()?.play(MediaActionSound.SHUTTER_CLICK)
         }
     }
 
@@ -62,27 +78,29 @@ class FeedbackHelper(private val context: Context) {
     }
 
     private fun vibrate(durationMs: Long, amplitude: Int) {
+        val vib = vibrator ?: return
         runCatching {
-            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                manager?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
-            if (vibrator == null || !vibrator.hasVibrator()) return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude))
+                vib.vibrate(VibrationEffect.createOneShot(durationMs, amplitude))
             } else {
                 @Suppress("DEPRECATION")
-                vibrator.vibrate(durationMs)
+                vib.vibrate(durationMs)
             }
         }
     }
 
+    /**
+     * Releases idle SoundPool memory when Android trims background apps.
+     * Automatically reloads transparently on the next screenshot.
+     */
+    fun trimAudio() {
+        synchronized(this) {
+            runCatching { shutterSound?.release() }
+            shutterSound = null
+        }
+    }
+
     fun release() {
-        shutterLoaded = false
-        runCatching { shutterSound?.release() }
-        shutterSound = null
+        trimAudio()
     }
 }

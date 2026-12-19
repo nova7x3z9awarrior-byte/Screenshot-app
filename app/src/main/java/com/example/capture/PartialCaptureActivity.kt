@@ -2,6 +2,11 @@ package com.example.capture
 
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -9,31 +14,35 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,16 +50,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
@@ -59,14 +70,15 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import com.example.R
 import com.example.ScreenshotsApp
+import com.example.ui.PartialActiveSelectionCanvas
+import com.example.ui.PartialDemoOverlay
+import com.example.ui.SelectionShape
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.AmoledBlack
-import com.example.ui.theme.CharcoalElevated
-import com.example.ui.theme.CharcoalSurface
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.ScreenshotsTheme
-import com.example.ui.theme.SolidDivider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -78,12 +90,16 @@ private enum class DragHandle {
     NONE, MOVE,
     TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT,
     LEFT, RIGHT, TOP, BOTTOM,
-    NEW_RECT,
+    NEW_SHAPE,
 }
+
+private val OverlayControlBg = Color(0xCC222222)
+private val OverlayControlBorder = Color(0x4DFFFFFF)
 
 class PartialCaptureActivity : ComponentActivity() {
 
     private var saving = false
+    private var ownershipTransferred = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -97,17 +113,19 @@ class PartialCaptureActivity : ComponentActivity() {
             return
         }
 
-        // Lock orientation to match the captured bitmap so mid-crop rotation never misaligns selection
+        // Lock orientation to match the captured frame so selection never misaligns on rotation
         requestedOrientation = if (sourceBitmap.width > sourceBitmap.height) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
 
+        val app = ScreenshotsApp.instance
         setContent {
             ScreenshotsTheme {
                 PartialCaptureScreen(
                     bitmap = sourceBitmap,
+                    onTickHaptic = { app.feedbackHelper.vibrateTick(true) },
                     onCancel = {
                         if (!saving) {
                             CaptureStore.consumeAndRecyclePendingPartialBitmap()
@@ -115,10 +133,10 @@ class PartialCaptureActivity : ComponentActivity() {
                             overrideNoAnim()
                         }
                     },
-                    onConfirmCrop = { normalizedRect ->
+                    onSaveCrop = { normalizedRect, shape ->
                         if (!saving) {
                             saving = true
-                            saveCroppedSelection(sourceBitmap, normalizedRect)
+                            saveCroppedSelectionInstant(normalizedRect, shape)
                         }
                     },
                 )
@@ -126,62 +144,83 @@ class PartialCaptureActivity : ComponentActivity() {
         }
     }
 
-    private fun saveCroppedSelection(source: Bitmap, norm: Rect) {
+    /**
+     * Crops the selected region (rectangle or transparent anti-aliased oval PNG),
+     * closes the selection screen immediately, displays the left-side preview right away,
+     * and encodes/saves the lossless PNG asynchronously in the background.
+     */
+    private fun saveCroppedSelectionInstant(norm: Rect, shape: SelectionShape) {
+        val ownedSource = CaptureStore.takePendingPartialBitmap()
+        if (ownedSource == null || ownedSource.isRecycled) {
+            Toast.makeText(this, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
+            finish()
+            overrideNoAnim()
+            return
+        }
+        ownershipTransferred = true
+
         lifecycleScope.launch {
             val app = ScreenshotsApp.instance
             val settings = app.settingsRepository.getCurrentSettings()
 
             val cropped = withContext(Dispatchers.Default) {
-                if (source.isRecycled) return@withContext null
-                val left = (norm.left * source.width).roundToInt().coerceIn(0, source.width - 1)
-                val top = (norm.top * source.height).roundToInt().coerceIn(0, source.height - 1)
-                val right = (norm.right * source.width).roundToInt().coerceIn(left + 1, source.width)
-                val bottom = (norm.bottom * source.height).roundToInt().coerceIn(top + 1, source.height)
                 try {
-                    Bitmap.createBitmap(source, left, top, right - left, bottom - top)
-                } catch (_: Exception) {
-                    null
+                    cropSelectionBitmap(ownedSource, norm, shape)
+                } finally {
+                    if (!ownedSource.isRecycled) ownedSource.recycle()
                 }
             }
 
             if (cropped == null) {
-                saving = false
                 Toast.makeText(this@PartialCaptureActivity, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
-                CaptureStore.consumeAndRecyclePendingPartialBitmap()
                 finish()
+                overrideNoAnim()
                 return@launch
             }
 
+            // Immediate shutter sound & haptic feedback
             app.feedbackHelper.playShutterSound(settings.screenshotSoundEnabled)
             app.feedbackHelper.vibrateCapture(settings.hapticFeedbackEnabled)
 
-            val saved = MediaStoreHelper.saveScreenshotPng(this@PartialCaptureActivity, cropped)
-            if (saved != null) {
-                if (settings.floatingPreviewEnabled) {
-                    app.floatingPreviewManager.show(
-                        screenshot = saved,
-                        fullBitmap = cropped,
-                        durationMs = settings.previewDuration.millis,
-                        hapticEnabled = settings.hapticFeedbackEnabled,
-                    )
-                } else {
-                    Toast.makeText(this@PartialCaptureActivity, R.string.msg_saved, Toast.LENGTH_SHORT).show()
+            if (settings.floatingPreviewEnabled) {
+                val thumbnail = withContext(Dispatchers.Default) {
+                    MediaStoreHelper.createPreviewThumbnail(cropped)
                 }
+                val saveJob = app.applicationScope.async(Dispatchers.IO) {
+                    try {
+                        MediaStoreHelper.saveScreenshotPng(app, cropped)
+                    } finally {
+                        if (!cropped.isRecycled) cropped.recycle()
+                    }
+                }
+                app.floatingPreviewManager.showWithBackgroundSave(
+                    thumbnail = thumbnail,
+                    saveJob = saveJob,
+                    durationMs = settings.previewDuration.millis,
+                    hapticEnabled = settings.hapticFeedbackEnabled,
+                )
             } else {
-                Toast.makeText(this@PartialCaptureActivity, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
+                app.applicationScope.launch(Dispatchers.IO) {
+                    val saved = try {
+                        MediaStoreHelper.saveScreenshotPng(app, cropped)
+                    } finally {
+                        if (!cropped.isRecycled) cropped.recycle()
+                    }
+                    withContext(Dispatchers.Main) {
+                        val res = if (saved != null) R.string.msg_saved else R.string.msg_capture_failed
+                        Toast.makeText(app, res, Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
 
-            if (cropped !== source && !cropped.isRecycled) {
-                cropped.recycle()
-            }
-            CaptureStore.consumeAndRecyclePendingPartialBitmap()
+            // Dismiss immediately with zero save spinner wait
             finish()
             overrideNoAnim()
         }
     }
 
     override fun onDestroy() {
-        if (isFinishing) {
+        if (isFinishing && !ownershipTransferred) {
             CaptureStore.consumeAndRecyclePendingPartialBitmap()
         }
         super.onDestroy()
@@ -198,9 +237,37 @@ class PartialCaptureActivity : ComponentActivity() {
     }
 }
 
-/**
- * Computes the exact rendered rectangle of a bitmap drawn with ContentScale.Fit inside viewSize.
- */
+private fun cropSelectionBitmap(source: Bitmap, norm: Rect, shape: SelectionShape): Bitmap? {
+    if (source.isRecycled) return null
+    val left = (norm.left * source.width).roundToInt().coerceIn(0, source.width - 1)
+    val top = (norm.top * source.height).roundToInt().coerceIn(0, source.height - 1)
+    val right = (norm.right * source.width).roundToInt().coerceIn(left + 1, source.width)
+    val bottom = (norm.bottom * source.height).roundToInt().coerceIn(top + 1, source.height)
+    val w = (right - left).coerceAtLeast(1)
+    val h = (bottom - top).coerceAtLeast(1)
+
+    return try {
+        val rectCrop = Bitmap.createBitmap(source, left, top, w, h)
+        if (shape == SelectionShape.RECTANGLE) {
+            rectCrop
+        } else {
+            // Render crisp anti-aliased transparent oval/circle PNG
+            val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(output)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.WHITE
+            }
+            canvas.drawOval(RectF(0f, 0f, w.toFloat(), h.toFloat()), paint)
+            paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+            canvas.drawBitmap(rectCrop, 0f, 0f, paint)
+            rectCrop.recycle()
+            output
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
 private fun computeFitBounds(viewSize: IntSize, bitmapW: Int, bitmapH: Int): Rect {
     if (viewSize.width <= 0 || viewSize.height <= 0 || bitmapW <= 0 || bitmapH <= 0) {
         return Rect.Zero
@@ -218,8 +285,9 @@ private fun computeFitBounds(viewSize: IntSize, bitmapW: Int, bitmapH: Int): Rec
 @Composable
 private fun PartialCaptureScreen(
     bitmap: Bitmap,
+    onTickHaptic: () -> Unit,
     onCancel: () -> Unit,
-    onConfirmCrop: (Rect) -> Unit,
+    onSaveCrop: (Rect, SelectionShape) -> Unit,
 ) {
     BackHandler(onBack = onCancel)
 
@@ -229,15 +297,17 @@ private fun PartialCaptureScreen(
         computeFitBounds(viewSize, bitmap.width, bitmap.height)
     }
 
-    // Normalized selection relative strictly to `imageBounds` (0f..1f)
-    var selection by remember { mutableStateOf(Rect(0.12f, 0.24f, 0.88f, 0.62f)) }
+    var selectedShape by remember { mutableStateOf(SelectionShape.RECTANGLE) }
+    var selection by remember { mutableStateOf<Rect?>(null) }
+    var isDragging by remember { mutableStateOf(false) }
     var activeHandle by remember { mutableStateOf(DragHandle.NONE) }
-    var newRectAnchor by remember { mutableStateOf(Offset.Zero) }
-    var isSaving by remember { mutableStateOf(false) }
+    var newShapeAnchor by remember { mutableStateOf(Offset.Zero) }
+    var activeTouchPos by remember { mutableStateOf<Offset?>(null) }
+    var saving by remember { mutableStateOf(false) }
 
-    val minFraction = 0.08f
-    val pxWidth = ((selection.right - selection.left) * bitmap.width).roundToInt().coerceAtLeast(1)
-    val pxHeight = ((selection.bottom - selection.top) * bitmap.height).roundToInt().coerceAtLeast(1)
+    val minFraction = 0.05f
+    val isResizingHandle = isDragging && activeHandle != DragHandle.NONE &&
+        activeHandle != DragHandle.MOVE && activeHandle != DragHandle.NEW_SHAPE
 
     Box(
         modifier = Modifier
@@ -250,32 +320,68 @@ private fun PartialCaptureScreen(
                 val ih = imageBounds.height
                 val il = imageBounds.left
                 val it = imageBounds.top
-                val hitRadius = 30.dp.toPx()
+                val hitRadius = 38.dp.toPx()
 
                 detectDragGestures(
                     onDragStart = { start ->
-                        val rectPx = Rect(
-                            left = il + selection.left * iw,
-                            top = it + selection.top * ih,
-                            right = il + selection.right * iw,
-                            bottom = it + selection.bottom * ih,
-                        )
-                        activeHandle = detectHandle(start, rectPx, hitRadius)
-                        if (activeHandle == DragHandle.NEW_RECT) {
-                            newRectAnchor = Offset(
+                        isDragging = true
+                        activeTouchPos = start
+                        val current = selection
+                        if (current == null) {
+                            activeHandle = DragHandle.NEW_SHAPE
+                            newShapeAnchor = Offset(
                                 ((start.x - il) / iw).coerceIn(0f, 1f),
                                 ((start.y - it) / ih).coerceIn(0f, 1f),
                             )
+                        } else {
+                            val rectPx = Rect(
+                                left = il + current.left * iw,
+                                top = it + current.top * ih,
+                                right = il + current.right * iw,
+                                bottom = it + current.bottom * ih,
+                            )
+                            val detected = detectHandle(start, rectPx, hitRadius)
+                            activeHandle = detected
+                            if (detected == DragHandle.NEW_SHAPE) {
+                                newShapeAnchor = Offset(
+                                    ((start.x - il) / iw).coerceIn(0f, 1f),
+                                    ((start.y - it) / ih).coerceIn(0f, 1f),
+                                )
+                            } else {
+                                onTickHaptic()
+                            }
                         }
                     },
-                    onDragEnd = { activeHandle = DragHandle.NONE },
-                    onDragCancel = { activeHandle = DragHandle.NONE },
+                    onDragEnd = {
+                        isDragging = false
+                        activeHandle = DragHandle.NONE
+                        activeTouchPos = null
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                        activeHandle = DragHandle.NONE
+                        activeTouchPos = null
+                    },
                     onDrag = { change, dragAmount ->
                         change.consume()
+                        activeTouchPos = change.position
                         val dx = dragAmount.x / iw
                         val dy = dragAmount.y / ih
-                        val cur = selection
 
+                        if (activeHandle == DragHandle.NEW_SHAPE) {
+                            val nx = ((change.position.x - il) / iw).coerceIn(0f, 1f)
+                            val ny = ((change.position.y - it) / ih).coerceIn(0f, 1f)
+                            val l = min(newShapeAnchor.x, nx)
+                            val r = max(newShapeAnchor.x, nx)
+                            val t = min(newShapeAnchor.y, ny)
+                            val b = max(newShapeAnchor.y, ny)
+                            if (r - l >= minFraction && b - t >= minFraction) {
+                                selection = Rect(l, t, r, b)
+                            }
+                            return@detectDragGestures
+                        }
+
+                        val cur = selection ?: return@detectDragGestures
                         selection = when (activeHandle) {
                             DragHandle.MOVE -> {
                                 val rw = cur.width
@@ -332,26 +438,13 @@ private fun PartialCaptureScreen(
                                 right = cur.right,
                                 bottom = (cur.bottom + dy).coerceIn(cur.top + minFraction, 1f),
                             )
-                            DragHandle.NEW_RECT -> {
-                                val nx = ((change.position.x - il) / iw).coerceIn(0f, 1f)
-                                val ny = ((change.position.y - it) / ih).coerceIn(0f, 1f)
-                                val l = min(newRectAnchor.x, nx)
-                                val r = max(newRectAnchor.x, nx)
-                                val t = min(newRectAnchor.y, ny)
-                                val b = max(newRectAnchor.y, ny)
-                                if (r - l >= minFraction && b - t >= minFraction) {
-                                    Rect(l, t, r, b)
-                                } else {
-                                    cur
-                                }
-                            }
-                            DragHandle.NONE -> cur
+                            else -> cur
                         }
                     },
                 )
             },
     ) {
-        // Aspect-ratio-accurate frozen screen frame (zero stretching!)
+        // Frozen captured screen frame (zero stretching)
         Image(
             bitmap = imageBitmap,
             contentDescription = null,
@@ -359,138 +452,235 @@ private fun PartialCaptureScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        // Solid dim scrim outside selection mapped strictly to imageBounds
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            if (imageBounds.width <= 0f || imageBounds.height <= 0f) return@Canvas
-            val l = imageBounds.left + selection.left * imageBounds.width
-            val t = imageBounds.top + selection.top * imageBounds.height
-            val r = imageBounds.left + selection.right * imageBounds.width
-            val b = imageBounds.top + selection.bottom * imageBounds.height
-            val dimColor = Color(0xAA000000)
-
-            drawRect(dimColor, Offset.Zero, Size(size.width, t))
-            drawRect(dimColor, Offset(0f, b), Size(size.width, size.height - b))
-            drawRect(dimColor, Offset(0f, t), Size(l, b - t))
-            drawRect(dimColor, Offset(r, t), Size(size.width - r, b - t))
-
-            drawRect(
-                color = PureWhite,
-                topLeft = Offset(l, t),
-                size = Size(r - l, b - t),
-                style = Stroke(width = 2.dp.toPx()),
+        val currentSelection = selection
+        if (currentSelection == null) {
+            // Dimmed overlay + looping animated drag demo showing how to draw the selected shape
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xAE000000)),
             )
-
-            val cornerLen = 22.dp.toPx()
-            val cornerStroke = 5.dp.toPx()
-
-            drawLine(AccentBlue, Offset(l, t), Offset(l + cornerLen, t), cornerStroke)
-            drawLine(AccentBlue, Offset(l, t), Offset(l, t + cornerLen), cornerStroke)
-            drawLine(AccentBlue, Offset(r, t), Offset(r - cornerLen, t), cornerStroke)
-            drawLine(AccentBlue, Offset(r, t), Offset(r, t + cornerLen), cornerStroke)
-            drawLine(AccentBlue, Offset(l, b), Offset(l + cornerLen, b), cornerStroke)
-            drawLine(AccentBlue, Offset(l, b), Offset(l, b - cornerLen), cornerStroke)
-            drawLine(AccentBlue, Offset(r, b), Offset(r - cornerLen, b), cornerStroke)
-            drawLine(AccentBlue, Offset(r, b), Offset(r, b - cornerLen), cornerStroke)
-
-            val barHalf = 14.dp.toPx()
-            val midX = (l + r) / 2f
-            val midY = (t + b) / 2f
-            drawLine(AccentBlue, Offset(midX - barHalf, t), Offset(midX + barHalf, t), cornerStroke)
-            drawLine(AccentBlue, Offset(midX - barHalf, b), Offset(midX + barHalf, b), cornerStroke)
-            drawLine(AccentBlue, Offset(l, midY - barHalf), Offset(l, midY + barHalf), cornerStroke)
-            drawLine(AccentBlue, Offset(r, midY - barHalf), Offset(r, midY + barHalf), cornerStroke)
+            PartialDemoOverlay(
+                shape = selectedShape,
+                imageBounds = imageBounds,
+            )
+        } else {
+            PartialActiveSelectionCanvas(
+                bitmap = imageBitmap,
+                imageBounds = imageBounds,
+                selection = currentSelection,
+                shape = selectedShape,
+                isResizing = isResizingHandle,
+                activeTouchPos = activeTouchPos,
+                showLoupe = isResizingHandle,
+            )
         }
 
-        // Top live dimensions & hint badge
-        Surface(
-            color = CharcoalSurface,
-            shape = RoundedCornerShape(20.dp),
+        // Top controls bar: X (left) + optional W×H px badge + Save (right, once selection exists)
+        AnimatedVisibility(
+            visible = !isDragging,
+            enter = fadeIn(),
+            exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopCenter)
+                .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(top = 12.dp)
-                .border(1.dp, SolidDivider, RoundedCornerShape(20.dp)),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
-            Text(
-                text = "$pxWidth × $pxHeight px  •  ${stringResource(R.string.partial_hint)}",
-                color = PureWhite,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-            )
-        }
-
-        // Bottom solid Cancel / Confirm action bar
-        Surface(
-            color = CharcoalSurface,
-            shape = RoundedCornerShape(28.dp),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 20.dp)
-                .border(1.dp, SolidDivider, RoundedCornerShape(28.dp)),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            ) {
-                TextButton(
+            Box(modifier = Modifier.fillMaxWidth()) {
+                // Top-left Cancel / X button
+                CircleIconControl(
+                    painter = rememberVectorPainter(Icons.Rounded.Close),
+                    contentDescription = stringResource(R.string.partial_cd_close),
+                    backgroundColor = OverlayControlBg,
+                    borderColor = OverlayControlBorder,
                     onClick = onCancel,
-                    enabled = !isSaving,
-                    colors = ButtonDefaults.textButtonColors(
-                        containerColor = CharcoalElevated,
-                        contentColor = PureWhite,
-                    ),
-                    shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier.testTag("partial_cancel_button"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = stringResource(R.string.partial_cancel),
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(start = 6.dp),
-                    )
-                }
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .testTag("partial_cancel_button"),
+                )
 
-                Button(
-                    onClick = {
-                        isSaving = true
-                        onConfirmCrop(selection)
-                    },
-                    enabled = !isSaving,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AccentBlue,
-                        contentColor = PureWhite,
-                    ),
-                    shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier.testTag("partial_confirm_button"),
-                ) {
-                    if (isSaving) {
-                        CircularProgressIndicator(
+                // Center subtle live dimensions pill (only when a selection is drawn)
+                if (currentSelection != null) {
+                    val pxW = ((currentSelection.right - currentSelection.left) * bitmap.width)
+                        .roundToInt().coerceAtLeast(1)
+                    val pxH = ((currentSelection.bottom - currentSelection.top) * bitmap.height)
+                        .roundToInt().coerceAtLeast(1)
+                    Surface(
+                        color = OverlayControlBg,
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .border(1.dp, OverlayControlBorder, RoundedCornerShape(20.dp)),
+                    ) {
+                        Text(
+                            text = "$pxW × $pxH px",
                             color = PureWhite,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
-                    Text(
-                        text = stringResource(R.string.partial_confirm),
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(start = 6.dp),
+                }
+
+                // Top-right Save button (appears cleanly once a selection exists)
+                if (currentSelection != null) {
+                    CircleIconControl(
+                        painter = painterResource(R.drawable.ic_save_shot),
+                        contentDescription = stringResource(R.string.partial_cd_save),
+                        backgroundColor = AccentBlue,
+                        borderColor = Color.Transparent,
+                        onClick = {
+                            if (!saving) {
+                                saving = true
+                                onSaveCrop(currentSelection, selectedShape)
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .testTag("partial_confirm_button"),
                     )
                 }
             }
         }
+
+        // Bottom controls (hidden while dragging):
+        // - Before selection: Rectangle & Circle shape selector (NO third/random freeform button)
+        // - After selection: Single circular Reset button (NO Edit, NO Share)
+        AnimatedVisibility(
+            visible = !isDragging,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 28.dp),
+        ) {
+            if (currentSelection == null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ShapeSelectorCircle(
+                        painter = painterResource(R.drawable.ic_shape_rect),
+                        contentDescription = stringResource(R.string.partial_shape_rectangle),
+                        selected = selectedShape == SelectionShape.RECTANGLE,
+                        onClick = {
+                            if (selectedShape != SelectionShape.RECTANGLE) {
+                                selectedShape = SelectionShape.RECTANGLE
+                                onTickHaptic()
+                            }
+                        },
+                        testTag = "partial_shape_rect_button",
+                    )
+                    ShapeSelectorCircle(
+                        painter = painterResource(R.drawable.ic_shape_circle),
+                        contentDescription = stringResource(R.string.partial_shape_circle),
+                        selected = selectedShape == SelectionShape.CIRCLE,
+                        onClick = {
+                            if (selectedShape != SelectionShape.CIRCLE) {
+                                selectedShape = SelectionShape.CIRCLE
+                                onTickHaptic()
+                            }
+                        },
+                        testTag = "partial_shape_circle_button",
+                    )
+                }
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            selection = null
+                            onTickHaptic()
+                        }
+                        .testTag("partial_reset_button"),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(OverlayControlBg)
+                            .border(1.dp, OverlayControlBorder, CircleShape),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_reset_circle),
+                            contentDescription = stringResource(R.string.partial_cd_reset),
+                            tint = PureWhite,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = stringResource(R.string.partial_reset),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = PureWhite,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CircleIconControl(
+    painter: Painter,
+    contentDescription: String,
+    backgroundColor: Color,
+    borderColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .background(backgroundColor)
+            .border(1.dp, borderColor, CircleShape)
+            .clickable(onClick = onClick),
+    ) {
+        Icon(
+            painter = painter,
+            contentDescription = contentDescription,
+            tint = PureWhite,
+            modifier = Modifier.size(22.dp),
+        )
+    }
+}
+
+@Composable
+private fun ShapeSelectorCircle(
+    painter: Painter,
+    contentDescription: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(56.dp)
+            .clip(CircleShape)
+            .background(if (selected) AccentBlue else OverlayControlBg)
+            .border(
+                width = 1.5.dp,
+                color = if (selected) PureWhite.copy(alpha = 0.25f) else OverlayControlBorder,
+                shape = CircleShape,
+            )
+            .clickable(onClick = onClick)
+            .testTag(testTag),
+    ) {
+        Icon(
+            painter = painter,
+            contentDescription = contentDescription,
+            tint = PureWhite,
+            modifier = Modifier.size(26.dp),
+        )
     }
 }
 
@@ -508,6 +698,6 @@ private fun detectHandle(point: Offset, rect: Rect, hitRadius: Float): DragHandl
         abs(point.y - rect.top) <= hitRadius && point.x in rect.left..rect.right -> DragHandle.TOP
         abs(point.y - rect.bottom) <= hitRadius && point.x in rect.left..rect.right -> DragHandle.BOTTOM
         rect.contains(point) -> DragHandle.MOVE
-        else -> DragHandle.NEW_RECT
+        else -> DragHandle.NEW_SHAPE
     }
 }

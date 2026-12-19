@@ -3,13 +3,20 @@ package com.example
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ComponentCallbacks2
 import android.os.Build
+import com.example.capture.CaptureStore
 import com.example.capture.FeedbackHelper
 import com.example.data.SettingsRepository
 import com.example.overlay.FloatingPreviewManager
 import com.example.overlay.ScrollingOverlayManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 class ScreenshotsApp : Application() {
+
+    val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     lateinit var settingsRepository: SettingsRepository
         private set
@@ -31,6 +38,26 @@ class ScreenshotsApp : Application() {
         floatingPreviewManager = FloatingPreviewManager(applicationContext, feedbackHelper)
         scrollingOverlayManager = ScrollingOverlayManager(applicationContext)
         createNotificationChannel()
+    }
+
+    /**
+     * Reclaims non-essential idle RAM under Android memory pressure without interrupting
+     * background Quick Settings tile or Accessibility capture readiness.
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            CaptureStore.clearInAppPreview()
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            feedbackHelper.trimAudio()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        CaptureStore.clearInAppPreview()
+        feedbackHelper.trimAudio()
     }
 
     override fun onTerminate() {

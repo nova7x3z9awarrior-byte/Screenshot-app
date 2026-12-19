@@ -6,9 +6,9 @@ import android.graphics.Rect
 import kotlin.math.abs
 
 /**
- * Lightweight vertical overlap detector and seamless stitcher for scrolling screenshots.
- * Fixes multi-section seam coordinate mapping, selects the highest-texture strip to avoid
- * sticky headers/FABs/solid backgrounds, and enforces memory limits safely.
+ * Ultra-fast, low-CPU vertical overlap detector and seamless stitcher for scrolling screenshots.
+ * Reads sampled pixel columns in bulk via row-level `getPixels()` instead of thousands of
+ * per-pixel JNI `getPixel()` calls — drastically reducing CPU time, GC pressure, and battery drain.
  */
 object BitmapStitcher {
 
@@ -31,32 +31,37 @@ object BitmapStitcher {
         val yEnd = (h - bottomIgnorePx).coerceIn(yStart + 1, h)
         val xStart = (w * 0.14f).toInt()
         val xEnd = (w * 0.86f).toInt()
+        val rowW = (xEnd - xStart).coerceAtLeast(1)
         val sampleCols = 24
         val sampleRows = 32
-        val xStep = ((xEnd - xStart) / (sampleCols + 1)).coerceAtLeast(1)
+        val xStep = (rowW / (sampleCols + 1)).coerceAtLeast(1)
         val yStep = ((yEnd - yStart) / (sampleRows + 1)).coerceAtLeast(1)
+
+        val prevRow = IntArray(rowW)
+        val nextRow = IntArray(rowW)
 
         var totalDiff = 0L
         var samples = 0
         var y = yStart + yStep
         while (y < yEnd) {
-            var x = xStart + xStep
-            while (x < xEnd) {
-                totalDiff += pixelL1Diff(previous.getPixel(x, y), next.getPixel(x, y))
+            previous.getPixels(prevRow, 0, rowW, xStart, y, rowW, 1)
+            next.getPixels(nextRow, 0, rowW, xStart, y, rowW, 1)
+            var x = xStep
+            while (x < rowW) {
+                totalDiff += pixelL1Diff(prevRow[x], nextRow[x])
                 samples++
                 x += xStep
             }
             y += yStep
         }
         if (samples == 0) return true
-        val avgDiff = totalDiff.toFloat() / samples.toFloat()
-        return avgDiff < 3.5f
+        return (totalDiff.toFloat() / samples.toFloat()) < 3.5f
     }
 
     /**
      * Finds how `next` aligns vertically with `previous` inside the safe scrollable area.
-     * `seamPrevY` is returned in `previous` (single-frame) coordinates.
-     * `stitch()` maps it accurately into accumulated `base` coordinates!
+     * Bulk-reads the inner 15%..85% horizontal band once into compact `IntArray` buffers
+     * so coarse + fine scans run purely in primitive JVM memory with zero JNI calls per pixel.
      */
     fun findNewContentOffset(
         previous: Bitmap,
@@ -74,40 +79,51 @@ object BitmapStitcher {
         val contentHeight = nextH - safeTop - safeBottom
         if (contentHeight < 140) return null
 
-        // Focus strictly on inner 15%..85% horizontally to avoid scrollbars and floating FABs
+        // Inner 15%..85% avoids scrollbars and floating action buttons
         val numCols = 32
         val colStart = (w * 0.15f).toInt()
         val colWidth = (w * 0.70f).toInt().coerceAtLeast(numCols)
         val colStep = (colWidth / numCols).coerceAtLeast(1)
-        val cols = IntArray(numCols) { i -> (colStart + i * colStep).coerceAtMost(w - 1) }
+        val relCols = IntArray(numCols) { i -> (i * colStep).coerceAtMost(colWidth - 1) }
 
         val stripHeight = 44.coerceAtMost(contentHeight / 6)
         val templateRows = 8
         val templateStep = (stripHeight / templateRows).coerceAtLeast(1)
 
-        // Pick the candidate strip with the highest luminance contrast (avoids flat dark/white areas)
+        // Downsample `next`'s entire safe vertical band into a compact flat array: 32 cols × nextH rows
+        val nextBand = IntArray(nextH * numCols)
+        val rowScratch = IntArray(colWidth)
+        for (y in safeTop until (nextH - safeBottom)) {
+            next.getPixels(rowScratch, 0, colWidth, colStart, y, colWidth, 1)
+            val rowOffset = y * numCols
+            for (c in 0 until numCols) {
+                nextBand[rowOffset + c] = rowScratch[relCols[c]]
+            }
+        }
+
+        // Select the highest-contrast candidate strip from `previous`
         val candidateFractions = floatArrayOf(0.84f, 0.72f, 0.60f, 0.48f)
-        var bestTemplateY = (safeTop + (contentHeight * 0.72f).toInt()).coerceAtMost(prevH - safeBottom - stripHeight - 8)
+        var bestTemplateY = (safeTop + (contentHeight * 0.72f).toInt())
+            .coerceAtMost(prevH - safeBottom - stripHeight - 8)
         var bestVariance = -1L
+
+        val prevBand = IntArray(templateRows * numCols)
+        val candidateBand = IntArray(templateRows * numCols)
 
         for (fraction in candidateFractions) {
             val candY = (safeTop + (contentHeight * fraction).toInt() - stripHeight)
                 .coerceIn(safeTop + 8, (prevH - safeBottom - stripHeight - 8).coerceAtLeast(safeTop + 8))
-            val v = computeStripVariance(previous, candY, cols, templateRows, templateStep)
+            sampleRowsFromBitmap(previous, candY, templateRows, templateStep, colStart, colWidth, relCols, rowScratch, candidateBand)
+            val v = computeVariance(candidateBand)
             if (v > bestVariance) {
                 bestVariance = v
                 bestTemplateY = candY
+                System.arraycopy(candidateBand, 0, prevBand, 0, candidateBand.size)
             }
         }
 
-        // If every candidate strip is completely flat/uniform, overlap cannot be trusted
         if (bestVariance < 120L) {
             return null
-        }
-
-        val template = Array(templateRows) { r ->
-            val y = (bestTemplateY + r * templateStep).coerceAtMost(prevH - 1)
-            IntArray(numCols) { c -> previous.getPixel(cols[c], y) }
         }
 
         val searchMinY = safeTop
@@ -116,10 +132,10 @@ object BitmapStitcher {
         var bestY = -1
         var bestScore = Long.MAX_VALUE
 
-        // Coarse scan (4px step)
+        // Fast pure-array coarse scan (4px step)
         var y = searchMinY
         while (y <= searchMaxY) {
-            val score = stripDiff(next, y, template, cols, templateStep)
+            val score = stripDiffFlat(nextBand, nextH, numCols, y, prevBand, templateRows, templateStep, bestScore)
             if (score < bestScore) {
                 bestScore = score
                 bestY = y
@@ -132,15 +148,14 @@ object BitmapStitcher {
         val refineMin = (bestY - 6).coerceAtLeast(searchMinY)
         val refineMax = (bestY + 6).coerceAtMost(searchMaxY)
         for (ry in refineMin..refineMax) {
-            val score = stripDiff(next, ry, template, cols, templateStep)
+            val score = stripDiffFlat(nextBand, nextH, numCols, ry, prevBand, templateRows, templateStep, bestScore)
             if (score < bestScore) {
                 bestScore = score
                 bestY = ry
             }
         }
 
-        val totalSamples = templateRows * numCols
-        val avgDiff = bestScore.toFloat() / totalSamples.toFloat()
+        val avgDiff = bestScore.toFloat() / (templateRows * numCols).toFloat()
         if (avgDiff > 18f) {
             return null
         }
@@ -148,19 +163,18 @@ object BitmapStitcher {
         val shiftPx = bestTemplateY - bestY
         if (shiftPx < 44) return null
 
-        // Secondary verification strip 28px above or below (prevents matching repeated divider lines/headers)
+        // Secondary verification strip 40px away to reject repeated dividers/sticky headers
         val verifyOffset = if (bestTemplateY - 40 >= safeTop + 8 && bestY - 40 >= safeTop) -40 else 40
         val prevVerifyY = bestTemplateY + verifyOffset
         val nextVerifyY = bestY + verifyOffset
         if (prevVerifyY in safeTop until (prevH - safeBottom - stripHeight) &&
             nextVerifyY in safeTop until (nextH - safeBottom - stripHeight)
         ) {
-            val verifyTemplate = Array(4) { r ->
-                val vy = (prevVerifyY + r * templateStep * 2).coerceAtMost(prevH - 1)
-                IntArray(numCols) { c -> previous.getPixel(cols[c], vy) }
-            }
-            val verifyScore = stripDiff(next, nextVerifyY, verifyTemplate, cols, templateStep * 2)
-            val verifyAvg = verifyScore.toFloat() / (4f * numCols)
+            val verifyRows = 4
+            val verifyTemplate = IntArray(verifyRows * numCols)
+            sampleRowsFromBitmap(previous, prevVerifyY, verifyRows, templateStep * 2, colStart, colWidth, relCols, rowScratch, verifyTemplate)
+            val verifyScore = stripDiffFlat(nextBand, nextH, numCols, nextVerifyY, verifyTemplate, verifyRows, templateStep * 2, Long.MAX_VALUE)
+            val verifyAvg = verifyScore.toFloat() / (verifyRows * numCols).toFloat()
             if (verifyAvg > 28f) {
                 return null
             }
@@ -181,12 +195,7 @@ object BitmapStitcher {
     }
 
     /**
-     * Stitches accumulated `base` with `next` cleanly at the matched seam.
-     *
-     * CRITICAL FIX: `overlap.seamPrevY` is in `prevFrame` coordinates. Because intermediate
-     * frames stop at `nextContentBottomY` (excluding bottom system bars), we convert to
-     * accumulated `base` coordinates using `(base.height - prevFrameContentBottomY) + overlap.seamPrevY`.
-     * This keeps stitching pixel-accurate across page 3, 4, 5, and beyond.
+     * Stitches accumulated `base` with `next` cleanly at the matched seam using single-frame -> base offset mapping.
      */
     fun stitch(
         base: Bitmap,
@@ -210,14 +219,12 @@ object BitmapStitcher {
         return try {
             val combined = Bitmap.createBitmap(targetWidth, finalHeight, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(combined)
-            // Upper accumulated canvas right up to the seam
             canvas.drawBitmap(
                 base,
                 Rect(0, 0, targetWidth, baseSeamY),
                 Rect(0, 0, targetWidth, baseSeamY),
                 null,
             )
-            // Newly revealed strip from `next` starting right at the matched seam
             canvas.drawBitmap(
                 next,
                 Rect(0, overlap.seamNextY, drawWidth, overlap.seamNextY + drawHeight),
@@ -230,9 +237,6 @@ object BitmapStitcher {
         }
     }
 
-    /**
-     * Appends the bottom navigation/inset area once at the very end when scrolling completes.
-     */
     fun appendFinalFooter(
         stitched: Bitmap,
         lastFrame: Bitmap,
@@ -263,47 +267,67 @@ object BitmapStitcher {
         }
     }
 
-    private fun computeStripVariance(
+    private fun sampleRowsFromBitmap(
         bitmap: Bitmap,
         startY: Int,
-        cols: IntArray,
         rows: Int,
         stepY: Int,
-    ): Long {
+        colStart: Int,
+        colWidth: Int,
+        relCols: IntArray,
+        rowScratch: IntArray,
+        out: IntArray,
+    ) {
         val h = bitmap.height
-        var sum = 0L
-        var sumSq = 0L
-        var count = 0
+        val numCols = relCols.size
         for (r in 0 until rows) {
             val y = (startY + r * stepY).coerceAtMost(h - 1)
-            for (c in cols.indices) {
-                val p = bitmap.getPixel(cols[c], y)
-                val luma = (((p shr 16) and 0xFF) * 3 + ((p shr 8) and 0xFF) * 6 + (p and 0xFF)) / 10
-                sum += luma
-                sumSq += luma * luma
-                count++
+            bitmap.getPixels(rowScratch, 0, colWidth, colStart, y, colWidth, 1)
+            val rowOffset = r * numCols
+            for (c in 0 until numCols) {
+                out[rowOffset + c] = rowScratch[relCols[c]]
             }
         }
+    }
+
+    private fun computeVariance(pixels: IntArray): Long {
+        val count = pixels.size
         if (count == 0) return 0L
+        var sum = 0L
+        var sumSq = 0L
+        for (i in 0 until count) {
+            val p = pixels[i]
+            val luma = (((p shr 16) and 0xFF) * 3 + ((p shr 8) and 0xFF) * 6 + (p and 0xFF)) / 10
+            sum += luma
+            sumSq += luma * luma
+        }
         val mean = sum / count
         return (sumSq / count) - (mean * mean)
     }
 
-    private fun stripDiff(
-        bitmap: Bitmap,
+    /**
+     * Pure flat-array diff with early abort whenever running sum already exceeds `abortAbove`.
+     */
+    private fun stripDiffFlat(
+        nextBand: IntArray,
+        nextH: Int,
+        numCols: Int,
         startY: Int,
-        template: Array<IntArray>,
-        cols: IntArray,
+        template: IntArray,
+        rows: Int,
         stepY: Int,
+        abortAbove: Long,
     ): Long {
         var sum = 0L
-        val h = bitmap.height
-        for (r in template.indices) {
-            val y = (startY + r * stepY).coerceAtMost(h - 1)
-            val row = template[r]
-            for (c in cols.indices) {
-                sum += pixelL1Diff(row[c], bitmap.getPixel(cols[c], y))
+        val maxY = nextH - 1
+        for (r in 0 until rows) {
+            val y = (startY + r * stepY).coerceAtMost(maxY)
+            val nextOff = y * numCols
+            val tplOff = r * numCols
+            for (c in 0 until numCols) {
+                sum += pixelL1Diff(template[tplOff + c], nextBand[nextOff + c])
             }
+            if (sum >= abortAbove) return sum
         }
         return sum
     }

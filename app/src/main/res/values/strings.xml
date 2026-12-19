@@ -60,7 +60,14 @@
     <!-- Partial Capture -->
     <string name="partial_confirm">Confirm</string>
     <string name="partial_cancel">Cancel</string>
-    <string name="partial_hint">Drag to select, move, or resize area</string>
+    <string name="partial_reset">Reset</string>
+    <string name="partial_save">Save</string>
+    <string name="partial_shape_rectangle">Rectangle</string>
+    <string name="partial_shape_circle">Circle</string>
+    <string name="partial_hint">Drag anywhere to select</string>
+    <string name="partial_cd_close">Cancel partial screenshot</string>
+    <string name="partial_cd_save">Save selected screenshot</string>
+    <string name="partial_cd_reset">Reset selection</string>
 
     <!-- Scrolling Capture -->
     <string name="scrolling_capturing">Capturing page…</string>

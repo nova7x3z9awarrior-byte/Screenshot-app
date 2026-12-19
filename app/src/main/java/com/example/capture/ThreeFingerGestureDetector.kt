@@ -3,6 +3,7 @@ package com.example.capture
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent
 import kotlin.math.abs
 
@@ -36,7 +37,7 @@ class ThreeFingerGestureDetector(
 
     private val longPressRunnable = Runnable {
         if (tracking && !triggered && isLongPressEnabled()) {
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             if (now - lastTriggerTimeMs >= cooldownMs) {
                 triggered = true
                 lastTriggerTimeMs = now
@@ -50,7 +51,7 @@ class ThreeFingerGestureDetector(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (event.pointerCount == 3) {
-                    val now = System.currentTimeMillis()
+                    val now = SystemClock.elapsedRealtime()
                     if (now - lastTriggerTimeMs < cooldownMs) {
                         cancel()
                         return
@@ -91,7 +92,7 @@ class ThreeFingerGestureDetector(
                 }
 
                 // Trigger 3-finger swipe down when motion is clearly downward and timely
-                val elapsed = System.currentTimeMillis() - startTimeMs
+                val elapsed = SystemClock.elapsedRealtime() - startTimeMs
                 if (
                     isSwipeDownEnabled() &&
                     dy >= swipeDistanceThresholdPx &&
@@ -99,7 +100,7 @@ class ThreeFingerGestureDetector(
                     elapsed <= maxSwipeDurationMs
                 ) {
                     triggered = true
-                    lastTriggerTimeMs = System.currentTimeMillis()
+                    lastTriggerTimeMs = SystemClock.elapsedRealtime()
                     handler.removeCallbacks(longPressRunnable)
                     tracking = false
                     onSwipeDown()

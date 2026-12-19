@@ -84,10 +84,10 @@ fun InAppFloatingPreviewHost(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val offsetX = remember(preview?.screenshot?.uri) { Animatable(0f) }
-    val offsetY = remember(preview?.screenshot?.uri) { Animatable(0f) }
-    var isDragging by remember(preview?.screenshot?.uri) { mutableStateOf(false) }
-    var isOverDelete by remember(preview?.screenshot?.uri) { mutableStateOf(false) }
+    val offsetX = remember(preview?.id) { Animatable(0f) }
+    val offsetY = remember(preview?.id) { Animatable(0f) }
+    var isDragging by remember(preview?.id) { mutableStateOf(false) }
+    var isOverDelete by remember(preview?.id) { mutableStateOf(false) }
     var deleteCenterX by remember { mutableFloatStateOf(0f) }
     var deleteCenterY by remember { mutableFloatStateOf(0f) }
     var rootWidth by remember { mutableFloatStateOf(0f) }
@@ -97,7 +97,7 @@ fun InAppFloatingPreviewHost(
     var previewW by remember { mutableFloatStateOf(0f) }
     var previewH by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(preview?.screenshot?.uri, isDragging) {
+    LaunchedEffect(preview?.id, isDragging) {
         if (preview != null && !isDragging) {
             delay(preview.durationMs)
             CaptureStore.clearInAppPreview()
@@ -161,10 +161,22 @@ fun InAppFloatingPreviewHost(
                         .padding(4.dp)
                         .clickable(enabled = !isDragging) {
                             val shot = activePreview.screenshot
+                            val deferred = activePreview.saveDeferred
                             CaptureStore.clearInAppPreview()
-                            MediaStoreHelper.openInDefaultGallery(context, shot)
+                            if (shot != null) {
+                                MediaStoreHelper.openInDefaultGallery(context, shot)
+                            } else if (deferred != null) {
+                                scope.launch {
+                                    val resolved = deferred.await()
+                                    if (resolved != null) {
+                                        MediaStoreHelper.openInDefaultGallery(context, resolved)
+                                    } else {
+                                        Toast.makeText(context, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
                         }
-                        .pointerInput(activePreview.screenshot.uri) {
+                        .pointerInput(activePreview.id) {
                             detectDragGestures(
                                 onDragStart = {
                                     isDragging = true
@@ -173,10 +185,12 @@ fun InAppFloatingPreviewHost(
                                 onDragEnd = {
                                     if (isOverDelete) {
                                         val shot = activePreview.screenshot
+                                        val deferred = activePreview.saveDeferred
                                         ScreenshotsApp.instance.feedbackHelper.vibrateDelete(activePreview.hapticEnabled)
                                         CaptureStore.clearInAppPreview()
                                         scope.launch {
-                                            val ok = MediaStoreHelper.deleteScreenshot(context, shot)
+                                            val resolved = shot ?: deferred?.await()
+                                            val ok = resolved != null && MediaStoreHelper.deleteScreenshot(context, resolved)
                                             val msg = if (ok) R.string.msg_deleted else R.string.msg_delete_failed
                                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                         }

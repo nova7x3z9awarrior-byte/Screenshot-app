@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity() {
                     settingsState?.let { loaded ->
                         latestSettings = loaded
                         settingsLoaded = true
+                        app.feedbackHelper.preloadIfEnabled(loaded.screenshotSoundEnabled)
                         if (!didInitTutorial) {
                             didInitTutorial = true
                             if (!loaded.tutorialSeen) {

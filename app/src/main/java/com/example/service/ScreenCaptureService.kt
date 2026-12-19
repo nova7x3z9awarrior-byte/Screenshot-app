@@ -35,6 +35,7 @@ import com.example.data.ScrollingStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -121,6 +122,8 @@ class ScreenCaptureService : Service() {
         val (width, height, densityDpi) = getRealDisplayMetrics()
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
+
+        ScreenshotsApp.instance.floatingPreviewManager.hideForCapture()
 
         if (action == ScreenshotAction.SCROLLING) {
             startScrollingWithProjection(projection, reader, width, height, densityDpi)
@@ -262,7 +265,7 @@ class ScreenCaptureService : Service() {
                         break
                     }
 
-                    delay(620L)
+                    delay(460L)
                     if (isStopping || CaptureStore.cancelScrollingRequested || CaptureStore.finishScrollingRequested) {
                         overlay.setTemporarilyVisible(true)
                         break
@@ -335,30 +338,44 @@ class ScreenCaptureService : Service() {
                     finalBase
                 }
 
+                val ownedFinalBitmap = finalBitmap
+                if (finalBitmap === stitchedBitmap) stitchedBitmap = null
+                if (finalBitmap === lastFrame) lastFrame = null
+
                 app.feedbackHelper.playShutterSound(settings.screenshotSoundEnabled)
                 app.feedbackHelper.vibrateCapture(settings.hapticFeedbackEnabled)
 
-                val saved = MediaStoreHelper.saveScreenshotPng(this@ScreenCaptureService, finalBitmap)
-                if (saved != null) {
-                    if (settings.floatingPreviewEnabled) {
-                        app.floatingPreviewManager.show(
-                            screenshot = saved,
-                            fullBitmap = finalBitmap,
-                            durationMs = settings.previewDuration.millis,
-                            hapticEnabled = settings.hapticFeedbackEnabled,
-                        )
-                    } else {
-                        Toast.makeText(this@ScreenCaptureService, R.string.msg_saved, Toast.LENGTH_SHORT).show()
+                if (settings.floatingPreviewEnabled) {
+                    val thumbnail = withContext(Dispatchers.Default) {
+                        MediaStoreHelper.createPreviewThumbnail(ownedFinalBitmap)
                     }
+                    val saveJob = app.applicationScope.async(Dispatchers.IO) {
+                        try {
+                            MediaStoreHelper.saveScreenshotPng(app, ownedFinalBitmap)
+                        } finally {
+                            if (!ownedFinalBitmap.isRecycled) ownedFinalBitmap.recycle()
+                        }
+                    }
+                    app.floatingPreviewManager.showWithBackgroundSave(
+                        thumbnail = thumbnail,
+                        saveJob = saveJob,
+                        durationMs = settings.previewDuration.millis,
+                        hapticEnabled = settings.hapticFeedbackEnabled,
+                    )
                     if (sections <= 1 && endedReasonToast != null) {
                         Toast.makeText(this@ScreenCaptureService, endedReasonToast, Toast.LENGTH_LONG).show()
                     }
                 } else {
-                    Toast.makeText(this@ScreenCaptureService, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
-                }
-
-                if (finalBitmap !== finalBase && !finalBitmap.isRecycled) {
-                    finalBitmap.recycle()
+                    val saved = MediaStoreHelper.saveScreenshotPng(this@ScreenCaptureService, ownedFinalBitmap)
+                    if (!ownedFinalBitmap.isRecycled) ownedFinalBitmap.recycle()
+                    if (saved != null) {
+                        Toast.makeText(this@ScreenCaptureService, R.string.msg_saved, Toast.LENGTH_SHORT).show()
+                        if (sections <= 1 && endedReasonToast != null) {
+                            Toast.makeText(this@ScreenCaptureService, endedReasonToast, Toast.LENGTH_LONG).show()
+                        }
+                    } else {
+                        Toast.makeText(this@ScreenCaptureService, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
+                    }
                 }
             } catch (_: Exception) {
                 Toast.makeText(this@ScreenCaptureService, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
@@ -433,27 +450,33 @@ class ScreenCaptureService : Service() {
 
         val app = ScreenshotsApp.instance
         val settings = app.settingsRepository.getCurrentSettings()
+        app.floatingPreviewManager.showCaptureFlash()
         app.feedbackHelper.playShutterSound(settings.screenshotSoundEnabled)
         app.feedbackHelper.vibrateCapture(settings.hapticFeedbackEnabled)
 
-        val saved = MediaStoreHelper.saveScreenshotPng(this, bitmap)
-        if (saved == null) {
-            bitmap.recycle()
-            Toast.makeText(this, R.string.msg_capture_failed, Toast.LENGTH_SHORT).show()
-            return
-        }
-
         if (settings.floatingPreviewEnabled) {
-            app.floatingPreviewManager.show(
-                screenshot = saved,
-                fullBitmap = bitmap,
+            val thumbnail = withContext(Dispatchers.Default) {
+                MediaStoreHelper.createPreviewThumbnail(bitmap)
+            }
+            val saveJob = app.applicationScope.async(Dispatchers.IO) {
+                try {
+                    MediaStoreHelper.saveScreenshotPng(app, bitmap)
+                } finally {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+            }
+            app.floatingPreviewManager.showWithBackgroundSave(
+                thumbnail = thumbnail,
+                saveJob = saveJob,
                 durationMs = settings.previewDuration.millis,
                 hapticEnabled = settings.hapticFeedbackEnabled,
             )
         } else {
-            Toast.makeText(this, R.string.msg_saved, Toast.LENGTH_SHORT).show()
+            val saved = MediaStoreHelper.saveScreenshotPng(this, bitmap)
+            if (!bitmap.isRecycled) bitmap.recycle()
+            val res = if (saved != null) R.string.msg_saved else R.string.msg_capture_failed
+            Toast.makeText(this, res, Toast.LENGTH_SHORT).show()
         }
-        bitmap.recycle()
     }
 
     private fun startForegroundSafe(): Boolean {

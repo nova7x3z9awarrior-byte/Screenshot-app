@@ -3,12 +3,15 @@ package com.example.capture
 import android.graphics.Bitmap
 import com.example.data.CapturedScreenshot
 import com.example.data.ScrollingStatus
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 data class InAppPreviewData(
-    val screenshot: CapturedScreenshot,
+    val id: Long,
+    val screenshot: CapturedScreenshot?,
+    val saveDeferred: Deferred<CapturedScreenshot?>? = null,
     val thumbnail: Bitmap,
     val durationMs: Long,
     val hapticEnabled: Boolean,
@@ -51,6 +54,18 @@ object CaptureStore {
     fun getPendingPartialBitmap(): Bitmap? {
         synchronized(lock) {
             return pendingPartialBitmap?.takeIf { !it.isRecycled }
+        }
+    }
+
+    /**
+     * Transfers ownership of the pending bitmap without recycling it yet so background cropping
+     * can safely finish after the Activity closes.
+     */
+    fun takePendingPartialBitmap(): Bitmap? {
+        synchronized(lock) {
+            val bmp = pendingPartialBitmap?.takeIf { !it.isRecycled }
+            pendingPartialBitmap = null
+            return bmp
         }
     }
 

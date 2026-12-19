@@ -32,6 +32,9 @@ class SettingsRepository(private val context: Context) {
         val TUTORIAL_SEEN = booleanPreferencesKey("tutorial_seen")
     }
 
+    @Volatile
+    private var cachedSettings: AppSettings? = null
+
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data
         .catch { exception ->
             if (exception is IOException) {
@@ -50,40 +53,51 @@ class SettingsRepository(private val context: Context) {
                 gestureSwipeDownEnabled = prefs[Keys.GESTURE_SWIPE_DOWN] ?: true,
                 gestureLongPressEnabled = prefs[Keys.GESTURE_LONG_PRESS] ?: true,
                 tutorialSeen = prefs[Keys.TUTORIAL_SEEN] ?: false,
-            )
+            ).also { cachedSettings = it }
         }
 
-    suspend fun getCurrentSettings(): AppSettings = settingsFlow.first()
+    suspend fun getCurrentSettings(): AppSettings = cachedSettings ?: settingsFlow.first()
+
+    /** Fast non-suspending snapshot for hot paths like Quick Settings tile refresh. */
+    fun getCachedSettingsOrNull(): AppSettings? = cachedSettings
 
     suspend fun setDefaultAction(action: ScreenshotAction) {
         context.settingsDataStore.edit { it[Keys.DEFAULT_ACTION] = action.key }
+        cachedSettings = cachedSettings?.copy(defaultAction = action)
     }
 
     suspend fun setFloatingPreviewEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.FLOATING_PREVIEW] = enabled }
+        cachedSettings = cachedSettings?.copy(floatingPreviewEnabled = enabled)
     }
 
     suspend fun setPreviewDuration(duration: PreviewDuration) {
         context.settingsDataStore.edit { it[Keys.PREVIEW_DURATION_MS] = duration.millis }
+        cachedSettings = cachedSettings?.copy(previewDuration = duration)
     }
 
     suspend fun setScreenshotSoundEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.SCREENSHOT_SOUND] = enabled }
+        cachedSettings = cachedSettings?.copy(screenshotSoundEnabled = enabled)
     }
 
     suspend fun setHapticFeedbackEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.HAPTIC_FEEDBACK] = enabled }
+        cachedSettings = cachedSettings?.copy(hapticFeedbackEnabled = enabled)
     }
 
     suspend fun setGestureSwipeDownEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.GESTURE_SWIPE_DOWN] = enabled }
+        cachedSettings = cachedSettings?.copy(gestureSwipeDownEnabled = enabled)
     }
 
     suspend fun setGestureLongPressEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.GESTURE_LONG_PRESS] = enabled }
+        cachedSettings = cachedSettings?.copy(gestureLongPressEnabled = enabled)
     }
 
     suspend fun setTutorialSeen(seen: Boolean) {
         context.settingsDataStore.edit { it[Keys.TUTORIAL_SEEN] = seen }
+        cachedSettings = cachedSettings?.copy(tutorialSeen = seen)
     }
 }
