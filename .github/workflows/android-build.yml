@@ -3,8 +3,6 @@ name: Android APK Build
 on:
   push:
     branches: [main]
-    paths:
-      - '**'
   workflow_dispatch:
 
 permissions:
@@ -32,11 +30,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 37
-        run: sdkmanager "platforms;android-37"
+      # GitHub-hosted Ubuntu runners already include Android command-line tools.
+      # Avoid android-actions/setup-android@v3: it invokes the obsolete "tools" package.
+      - name: Install required Android SDK platform
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-37"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
