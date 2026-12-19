@@ -40,6 +40,18 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew --version
+      - name: Generate debug keystore
+        run: |
+          keytool -genkeypair -noprompt \
+            -keystore "$GITHUB_WORKSPACE/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          test -s "$GITHUB_WORKSPACE/debug.keystore"
       - name: Build debug APK
         run: ./gradlew --no-daemon --stacktrace clean assembleDebug
       - name: Prepare release signing key
