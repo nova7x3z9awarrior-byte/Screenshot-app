@@ -1,0 +1,120 @@
+<resources>
+    <string name="app_name">Screenshots</string>
+    <string name="tile_label">Screenshot</string>
+
+    <!-- Actions -->
+    <string name="action_full_screen">Full-Screen Screenshot</string>
+    <string name="action_full_screen_short">Full-Screen</string>
+    <string name="action_partial">Partial Screenshot</string>
+    <string name="action_partial_short">Partial</string>
+    <string name="action_scrolling">Scrolling Screenshot</string>
+    <string name="action_scrolling_short">Scrolling</string>
+
+    <!-- Section Titles -->
+    <string name="section_capture_now">Capture</string>
+    <string name="section_screenshot_settings">Screenshot Settings</string>
+    <string name="section_gesture_settings">Gesture Settings</string>
+    <string name="section_quick_settings">Quick Settings</string>
+    <string name="section_tutorial">Tutorial</string>
+
+    <!-- Screenshot Settings -->
+    <string name="setting_default_action">Default screenshot action</string>
+    <string name="setting_floating_preview">Floating preview</string>
+    <string name="setting_floating_preview_desc">Show compact thumbnail on the left edge after capture</string>
+    <string name="setting_preview_duration">Preview disappearance duration</string>
+    <string name="setting_screenshot_sound">Screenshot sound</string>
+    <string name="setting_screenshot_sound_desc">Play shutter sound when capturing</string>
+    <string name="setting_haptic_feedback">Haptic feedback</string>
+    <string name="setting_haptic_feedback_desc">Vibrate on capture, gestures, and delete target</string>
+
+    <!-- Gesture Settings -->
+    <string name="setting_gesture_swipe_down">Three-finger swipe-down</string>
+    <string name="setting_gesture_swipe_down_desc">Swipe down with 3 fingers to capture full screen</string>
+    <string name="setting_gesture_long_press">Three-finger long-press</string>
+    <string name="setting_gesture_long_press_desc">Long press with 3 fingers to take a partial screenshot</string>
+    <string name="gesture_service_title">Capture &amp; gesture service</string>
+    <string name="gesture_service_enabled">Accessibility service active (API 30+ fast capture &amp; auto-scroll enabled)</string>
+    <string name="gesture_service_disabled">Optional for fast capture and required for auto-scrolling screenshot</string>
+    <string name="gesture_system_note">Android prevents third-party apps from silently intercepting raw 3-finger touches over other apps. Gestures always work inside Screenshots, and system-wide capture works via Quick Settings tile.</string>
+
+    <!-- Quick Settings -->
+    <string name="qs_configured_action">Configured default action</string>
+    <string name="qs_instructions_title">Add to Quick Settings</string>
+    <string name="qs_instructions_body">1. Swipe down twice from the top of your screen.\n2. Tap the edit (pencil) icon in Quick Settings.\n3. Drag the \"Screenshot\" tile into your active tiles.\n4. Tap the tile anytime to run your selected default action.</string>
+
+    <!-- Tutorial -->
+    <string name="tutorial_open">Interactive tutorial</string>
+    <string name="tutorial_open_desc">4-slide guide for gestures, scrolling, and drag-to-delete</string>
+    <string name="tutorial_slide1_title">Partial Screenshot</string>
+    <string name="tutorial_slide1_desc">Long press with 3 fingers to take a partial screenshot.</string>
+    <string name="tutorial_slide2_title">Full-Screen Capture</string>
+    <string name="tutorial_slide2_desc">Swipe down with 3 fingers to capture the full screen.</string>
+    <string name="tutorial_slide3_title">Scrolling Screenshot</string>
+    <string name="tutorial_slide3_desc">Capture long pages and combine them into one continuous screenshot.</string>
+    <string name="tutorial_slide4_title">Drag to Delete</string>
+    <string name="tutorial_slide4_desc">Drag the floating window to the bottom of the screen to delete the picture.</string>
+    <string name="tutorial_done">Done</string>
+    <string name="tutorial_next">Next</string>
+    <string name="tutorial_skip">Skip</string>
+
+    <!-- Partial Capture -->
+    <string name="partial_confirm">Confirm</string>
+    <string name="partial_cancel">Cancel</string>
+    <string name="partial_hint">Drag to select, move, or resize area</string>
+
+    <!-- Scrolling Capture -->
+    <string name="scrolling_capturing">Capturing page…</string>
+    <string name="scrolling_progress">Capturing #%1$d (%2$dpx)</string>
+    <string name="scrolling_finish">Finish</string>
+    <string name="scrolling_cancel">Cancel</string>
+    <string name="scrolling_stop">Stop</string>
+    <string name="scrolling_unsupported">This screen cannot be scrolled automatically or reached the bottom.</string>
+    <string name="scrolling_needs_accessibility">Auto-scrolling requires the Accessibility Service so the app can scroll pages and stitch sections.</string>
+    <string name="scrolling_needs_overlay">Allow "Display over other apps" first so Finish and Cancel controls can stay visible during scrolling capture.</string>
+    <string name="scrolling_saving">Saving screenshot…</string>
+    <string name="msg_rate_limited">Please wait a moment before taking another screenshot.</string>
+
+    <!-- Permissions & Notifications -->
+    <string name="perm_overlay_title">Display over other apps</string>
+    <string name="perm_overlay_desc">Required to show the left-side floating screenshot preview over any app.</string>
+    <string name="perm_notifications_title">Notifications</string>
+    <string name="perm_notifications_desc">Required on Android 13+ for screen capture service indicator.</string>
+    <string name="perm_storage_title">Storage access</string>
+    <string name="perm_storage_desc">Required on Android 9 and older to save screenshots to Pictures/Screenshots.</string>
+    <string name="perm_grant">Allow</string>
+    <string name="perm_open_settings">Open Settings</string>
+    <string name="accessibility_service_description">Used only when you trigger a screenshot to capture full, partial, or scrolling screen sections and perform automatic scroll gestures for long pages.</string>
+
+    <!-- Feedback Messages -->
+    <string name="msg_saved">Screenshot saved</string>
+    <string name="msg_deleted">Screenshot deleted</string>
+    <string name="msg_delete_failed">Could not delete screenshot</string>
+    <string name="msg_capture_failed">Screenshot capture failed</string>
+    <string name="msg_capture_cancelled">Capture cancelled</string>
+    <string name="msg_no_gallery">No gallery app found to open screenshot</string>
+    <string name="msg_gesture_full">3-finger swipe detected</string>
+    <string name="msg_gesture_partial">3-finger long-press detected</string>
+    <string name="msg_secure_window">Capture blocked by protected app content</string>
+    <string name="delete_target_label">Delete</string>
+
+    <!-- Dialogs -->
+    <string name="dialog_accessibility_title">Enable Accessibility Service</string>
+    <string name="dialog_accessibility_body">Screenshots uses Accessibility Service strictly for:\n\n• Fast full &amp; partial capture without repeated screen-share prompts (Android 11+).\n• Performing automatic scroll gestures during Scrolling Screenshot.\n\nNo personal data, passwords, or screen text are collected or sent anywhere. On Android, third-party apps cannot passively intercept raw 3-finger touches over other apps; use the Quick Settings tile for instant capture anywhere.</string>
+    <string name="dialog_enable">Enable</string>
+    <string name="dialog_not_now">Not now</string>
+    <string name="dialog_close">Close</string>
+
+    <!-- Notification Channel -->
+    <string name="notif_channel_name">Screenshot Capture</string>
+    <string name="notif_channel_desc">Shown briefly while capturing a screenshot</string>
+    <string name="notif_capturing_title">Capturing screenshot…</string>
+    <string name="notif_scrolling_title">Scrolling screenshot active</string>
+
+    <!-- Content Descriptions -->
+    <string name="cd_back">Back</string>
+    <string name="cd_capture_full">Capture full-screen screenshot</string>
+    <string name="cd_capture_partial">Capture partial screenshot</string>
+    <string name="cd_capture_scrolling">Capture scrolling screenshot</string>
+    <string name="cd_preview_thumbnail">Captured screenshot preview. Tap to open in gallery, drag to bottom to delete.</string>
+    <string name="cd_delete_icon">Delete screenshot</string>
+</resources>

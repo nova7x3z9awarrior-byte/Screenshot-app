@@ -1,0 +1,6 @@
+{
+  "name": "Screenshots",
+  "description": "Lightweight AMOLED screenshot utility with full-screen, partial, and scrolling capture, Quick Settings tile, gestures, floating preview, and drag-to-delete.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
